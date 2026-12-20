@@ -1791,6 +1791,234 @@ describe("OpenRouterHandler", () => {
 				expect((thrown as Error).message, name).not.toContain("OpenRouter")
 			}
 		})
+
+		it("rejects with AbortError and detaches the caller signal when the abort lands mid-request", async () => {
+			const controller = new AbortController()
+			const liveListeners = new Set<unknown>()
+			const add = controller.signal.addEventListener.bind(controller.signal)
+			const remove = controller.signal.removeEventListener.bind(controller.signal)
+			vitest.spyOn(controller.signal, "addEventListener").mockImplementation((type, listener, options) => {
+				liveListeners.add(listener)
+				add(type, listener, options)
+			})
+			vitest.spyOn(controller.signal, "removeEventListener").mockImplementation((type, listener, options) => {
+				liveListeners.delete(listener)
+				remove(type, listener, options)
+			})
+			// Stands in for the SDK request: it settles only when its transport aborts, so the
+			// rejection below can only come from the provider's own abort handling.
+			const mockCreate = vitest.fn(
+				(_params: unknown, options?: { signal?: AbortSignal }) =>
+					new Promise((_resolve, reject) => {
+						options?.signal?.addEventListener("abort", () => reject(new Error("Request was aborted.")))
+					}),
+			)
+			const originalChat = Object.getOwnPropertyDescriptor(OpenAI.prototype, "chat")
+			Object.defineProperty(OpenAI.prototype, "chat", {
+				configurable: true,
+				writable: true,
+				value: { completions: { create: mockCreate } },
+			})
+
+			try {
+				const handler = new OpenRouterHandler(mockOptions)
+				const completion = handler.completePrompt("test prompt", { abortSignal: controller.signal })
+				// Poll the observable condition: the request is in flight once the SDK double saw it.
+				await vitest.waitFor(() => expect(mockCreate).toHaveBeenCalledTimes(1))
+
+				controller.abort()
+
+				let rejection: unknown
+				try {
+					await completion
+				} catch (error) {
+					rejection = error
+				}
+				// The Task.ts abort contract: name "AbortError", message ending in "aborted".
+				expect(rejection).toBeInstanceOf(Error)
+				expect((rejection as Error).name).toBe("AbortError")
+				expect((rejection as Error).message).toBe(`The ${providerIdentifiers.openrouter} request was aborted`)
+				// A cancellation is not a provider failure: no ApiProviderError wrapper.
+				expect(rejection).not.toBeInstanceOf(ApiProviderError)
+
+				// The SDK received a per-request signal, and the caller's stop aborted it.
+				const forwarded = (mockCreate.mock.calls[0][1] as { signal?: AbortSignal }).signal
+				expect(forwarded).toBeDefined()
+				expect(forwarded).not.toBe(controller.signal)
+				expect(forwarded?.aborted).toBe(true)
+
+				// The request left through the finally block: the bridge listener attached to the
+				// caller's long-lived signal is gone, so completed requests do not pile them up.
+				expect(liveListeners.size).toBe(0)
+			} finally {
+				if (originalChat) {
+					Object.defineProperty(OpenAI.prototype, "chat", originalChat)
+				}
+			}
+		})
+
+		it("rejects with AbortError without calling the API when the caller already aborted", async () => {
+			const controller = new AbortController()
+			controller.abort()
+			const mockCreate = vitest.fn().mockResolvedValue({
+				id: "completion-1",
+				choices: [{ message: { role: "assistant", content: "too late" }, index: 0 }],
+			})
+			const originalChat = Object.getOwnPropertyDescriptor(OpenAI.prototype, "chat")
+			Object.defineProperty(OpenAI.prototype, "chat", {
+				configurable: true,
+				writable: true,
+				value: { completions: { create: mockCreate } },
+			})
+
+			try {
+				const handler = new OpenRouterHandler(mockOptions)
+				let rejection: unknown
+				try {
+					await handler.completePrompt("test prompt", { abortSignal: controller.signal })
+				} catch (error) {
+					rejection = error
+				}
+				// The Task.ts abort contract: name "AbortError", message ending in "aborted".
+				expect(rejection).toBeInstanceOf(Error)
+				expect((rejection as Error).name).toBe("AbortError")
+				expect((rejection as Error).message).toBe(`The ${providerIdentifiers.openrouter} request was aborted`)
+				// A cancellation is not a provider failure: no ApiProviderError wrapper.
+				expect(rejection).not.toBeInstanceOf(ApiProviderError)
+				// A pre-aborted call must not reach the API at all.
+				expect(mockCreate).not.toHaveBeenCalled()
+			} finally {
+				if (originalChat) {
+					Object.defineProperty(OpenAI.prototype, "chat", originalChat)
+				}
+			}
+		})
+
+		it("rejects with AbortError when the caller aborts while the model lookup is loading", async () => {
+			const controller = new AbortController()
+			// Stands in for a catalog lookup that never settles on its own.
+			mockGetModelEndpoints.mockImplementationOnce(() => new Promise(() => {}))
+			const mockCreate = vitest.fn().mockResolvedValue({
+				id: "completion-1",
+				choices: [{ message: { role: "assistant", content: "too late" }, index: 0 }],
+			})
+			const originalChat = Object.getOwnPropertyDescriptor(OpenAI.prototype, "chat")
+			Object.defineProperty(OpenAI.prototype, "chat", {
+				configurable: true,
+				writable: true,
+				value: { completions: { create: mockCreate } },
+			})
+
+			try {
+				const handler = new OpenRouterHandler(mockOptions)
+				const completion = handler.completePrompt("test prompt", { abortSignal: controller.signal })
+				// Poll the observable condition: the lookup is loading once the cache double saw it.
+				await vitest.waitFor(() => expect(mockGetModelEndpoints).toHaveBeenCalledTimes(1))
+
+				controller.abort()
+
+				let rejection: unknown
+				try {
+					await completion
+				} catch (error) {
+					rejection = error
+				}
+				// The Task.ts abort contract: name "AbortError", message ending in "aborted".
+				expect(rejection).toBeInstanceOf(Error)
+				expect((rejection as Error).name).toBe("AbortError")
+				expect((rejection as Error).message).toBe(`The ${providerIdentifiers.openrouter} request was aborted`)
+				// A cancellation is not a provider failure: no ApiProviderError wrapper.
+				expect(rejection).not.toBeInstanceOf(ApiProviderError)
+				// The abort reached the lookup, so the request was never sent.
+				expect(mockCreate).not.toHaveBeenCalled()
+			} finally {
+				if (originalChat) {
+					Object.defineProperty(OpenAI.prototype, "chat", originalChat)
+				}
+			}
+		})
+
+		it("rejects with AbortError instead of returning a completion that arrives after the abort", async () => {
+			const controller = new AbortController()
+			const mockCreate = vitest.fn(async () => {
+				// The transport delivers its answer right after the caller gave up. Whichever guard
+				// wins the race, the caller must see the abort, never the late answer.
+				controller.abort()
+				return {
+					id: "late-1",
+					choices: [{ message: { role: "assistant", content: "late answer" }, index: 0 }],
+				}
+			})
+			const originalChat = Object.getOwnPropertyDescriptor(OpenAI.prototype, "chat")
+			Object.defineProperty(OpenAI.prototype, "chat", {
+				configurable: true,
+				writable: true,
+				value: { completions: { create: mockCreate } },
+			})
+
+			try {
+				const handler = new OpenRouterHandler(mockOptions)
+				let rejection: unknown
+				let content: string | undefined
+				try {
+					content = await handler.completePrompt("test prompt", { abortSignal: controller.signal })
+				} catch (error) {
+					rejection = error
+				}
+				expect(content, "an aborted completion must not return the late answer").toBeUndefined()
+				// The Task.ts abort contract: name "AbortError", message ending in "aborted".
+				expect(rejection).toBeInstanceOf(Error)
+				expect((rejection as Error).name).toBe("AbortError")
+				expect((rejection as Error).message).toBe(`The ${providerIdentifiers.openrouter} request was aborted`)
+				// A cancellation is not a provider failure: no ApiProviderError wrapper.
+				expect(rejection).not.toBeInstanceOf(ApiProviderError)
+			} finally {
+				if (originalChat) {
+					Object.defineProperty(OpenAI.prototype, "chat", originalChat)
+				}
+			}
+		})
+
+		it("forwards a positive per-request timeout to the SDK and drops a non-positive one", async () => {
+			const mockCreate = vitest
+				.fn()
+				.mockResolvedValueOnce({
+					id: "completion-1",
+					choices: [{ message: { role: "assistant", content: "fast" }, index: 0 }],
+				})
+				.mockResolvedValueOnce({
+					id: "completion-2",
+					choices: [{ message: { role: "assistant", content: "no deadline" }, index: 0 }],
+				})
+			const originalChat = Object.getOwnPropertyDescriptor(OpenAI.prototype, "chat")
+			Object.defineProperty(OpenAI.prototype, "chat", {
+				configurable: true,
+				writable: true,
+				value: { completions: { create: mockCreate } },
+			})
+
+			try {
+				const handler = new OpenRouterHandler(mockOptions)
+
+				// Behaviour change beyond abort wiring: a positive timeoutMs now reaches the SDK as a
+				// per-request deadline, normalized by toSdkTimeoutMs.
+				expect(await handler.completePrompt("test prompt", { timeoutMs: 1500 })).toBe("fast")
+				const withDeadline = mockCreate.mock.calls[0][1] as { signal?: AbortSignal; timeout?: number }
+				expect(withDeadline.timeout).toBe(1500)
+				expect(withDeadline.signal).toBeInstanceOf(AbortSignal)
+
+				expect(await handler.completePrompt("test prompt", { timeoutMs: 0 })).toBe("no deadline")
+				const withoutDeadline = mockCreate.mock.calls[1][1] as { signal?: AbortSignal; timeout?: number }
+				// The SDK rejects a zero timeout, so the option is dropped instead of forwarded.
+				expect(withoutDeadline).not.toHaveProperty("timeout")
+				// With neither a caller signal nor a timeout, the client-level timeout stays in charge.
+				expect(withoutDeadline).not.toHaveProperty("signal")
+			} finally {
+				if (originalChat) {
+					Object.defineProperty(OpenAI.prototype, "chat", originalChat)
+				}
+			}
+		})
 	})
 
 	describe("model catalog", () => {
