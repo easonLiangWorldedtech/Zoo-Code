@@ -46,6 +46,7 @@ import {
 	OpencodeGoHandler,
 	KenariHandler,
 	NanoGptHandler,
+	ZooPassHandler,
 	ZooGatewayHandler,
 	MiniMaxHandler,
 	MimoHandler,
@@ -75,6 +76,8 @@ export interface SingleCompletionHandler {
 }
 
 export interface ApiHandlerCreateMessageMetadata {
+	/** Positive per-request SDK deadline override, in milliseconds. */
+	timeoutMs?: number
 	/**
 	 * Task ID used for tracking and provider-specific features:
 	 * - Roo: Sent as X-Roo-Task-ID header
@@ -141,6 +144,9 @@ export interface ModelCacheScope {
 }
 
 export interface ApiHandler {
+	/** Drain interrupted streams before history captures signatures that can arrive in later chunks. */
+	readonly requiresThoughtSignatureDrain?: boolean
+
 	createMessage(
 		systemPrompt: string,
 		messages: Anthropic.Messages.MessageParam[],
@@ -169,6 +175,16 @@ export interface ApiHandler {
 	 * inflated live window); others leave it undefined and callers fall back.
 	 */
 	getCondenseContextWindow?(): number
+
+	/**
+	 * Returns input characters over the provider's admission budget (≤ 0 if they fit).
+	 * The provider cannot trim tool results flattened to text for summary requests.
+	 */
+	measureInputOverageChars?(
+		systemPrompt: string,
+		messages: Anthropic.Messages.MessageParam[],
+		metadata?: ApiHandlerCreateMessageMetadata,
+	): number
 
 	/**
 	 * Counts tokens for content blocks
@@ -277,6 +293,8 @@ export function buildApiHandler(configuration: ProviderSettings): ApiHandler {
 			return new KenariHandler(options)
 		case providerIdentifiers.nanogpt:
 			return new NanoGptHandler(options)
+		case providerIdentifiers.zooPass:
+			return new ZooPassHandler(options)
 		case providerIdentifiers.zooGateway:
 			return new ZooGatewayHandler(options)
 		case providerIdentifiers.minimax:

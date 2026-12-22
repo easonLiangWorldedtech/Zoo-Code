@@ -66,10 +66,13 @@ import { ChatTextArea } from "./ChatTextArea"
 import TaskHeader from "./TaskHeader"
 import ProfileViolationWarning from "./ProfileViolationWarning"
 import { CheckpointWarning } from "./CheckpointWarning"
+import { DynamicToolsStatus } from "./DynamicToolsStatus"
 import { QueuedMessages } from "./QueuedMessages"
 import { WorktreeSelector } from "./WorktreeSelector"
 import FileChangesPanel from "./FileChangesPanel"
 import { useScrollLifecycle } from "@src/hooks/useScrollLifecycle"
+import { useEventCallback } from "@src/hooks/useEventCallback"
+import { isMessageForCurrentTask, useManualCondenseWait } from "./hooks/useManualCondenseWait"
 
 export interface ChatViewProps {
 	isHidden: boolean
@@ -188,7 +191,14 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 	const [inputValue, setInputValue] = useState("")
 	const inputValueRef = useRef(inputValue)
 	const textAreaRef = useRef<HTMLTextAreaElement>(null)
-	const [sendingDisabled, setSendingDisabled] = useState(false)
+	const [baseSendingDisabled, setSendingDisabled] = useState(false)
+	// The manual-condense wait is kept apart so ending it never lifts another operation's restriction.
+	const {
+		waitingTaskId: manualCondenseTaskId,
+		startWait: startManualCondenseWait,
+		finishWait: finishManualCondenseWait,
+	} = useManualCondenseWait(currentTaskId)
+	const sendingDisabled = baseSendingDisabled || manualCondenseTaskId !== undefined
 	const [selectedImages, setSelectedImages] = useState<string[]>([])
 
 	// We need to hold on to the ask because useEffect > lastMessage will always
@@ -686,7 +696,7 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 	 * @param text - The message text to send
 	 * @param images - Array of image data URLs to send with the message
 	 */
-	const handleSendMessage = useCallback(
+	const handleSendMessage = useEventCallback(
 		(text: string, images: string[], segmentsOverride?: MentionSegment[]) => {
 			text = text.trim()
 			const segments = segmentsOverride ? trimSegments(segmentsOverride) : segmentsFor(text)
@@ -774,37 +784,25 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 				handleChatReset()
 			}
 		},
-		[
-			handleChatReset,
-			markFollowUpAsAnswered,
-			sendingDisabled,
-			isStreaming,
-			messageQueue.length,
-			apiConfiguration.apiProvider,
-			segmentsFor,
-			postDraft,
-		], // messagesRef and clineAskRef are stable
 	)
+	const sendCurrentInput = useEventCallback(() => handleSendMessage(inputValue, selectedImages))
 
-	const handleSetChatBoxMessage = useCallback(
-		(text: string, images: string[], inserted?: MentionSegment[]) => {
-			// Segments that are missing or do not match the text are all generated.
-			const insertedSegments = normalizeSegments(text, inserted)
-			if (inputValue === "") {
-				segmentsRef.current = insertedSegments
-				setInputValue(text)
-			} else {
-				segmentsRef.current = [
-					...(segmentsRef.current ?? userSegments(inputValue)),
-					...generatedSegments(" "),
-					...insertedSegments,
-				]
-				setInputValue(inputValue + " " + text)
-			}
-			setSelectedImages([...selectedImages, ...images])
-		},
-		[inputValue, selectedImages],
-	)
+	const handleSetChatBoxMessage = useEventCallback((text: string, images: string[], inserted?: MentionSegment[]) => {
+		// Segments that are missing or do not match the text are all generated.
+		const insertedSegments = normalizeSegments(text, inserted)
+		if (inputValue === "") {
+			segmentsRef.current = insertedSegments
+			setInputValue(text)
+		} else {
+			segmentsRef.current = [
+				...(segmentsRef.current ?? userSegments(inputValue)),
+				...generatedSegments(" "),
+				...insertedSegments,
+			]
+			setInputValue(inputValue + " " + text)
+		}
+		setSelectedImages((existingImages) => appendImages(existingImages, images, MAX_IMAGES_PER_MESSAGE))
+	})
 
 	const startNewTask = useCallback(() => {
 		setShowRetiredProviderWarning(false)
@@ -869,104 +867,94 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 	// This logic depends on the useEffect[messages] above to set clineAsk,
 	// after which buttons are shown and we then send an askResponse to the
 	// extension.
-	const handlePrimaryButtonClick = useCallback(
-		(text?: string, images?: string[]) => {
-			// Mark that user has responded
-			userRespondedRef.current = true
+	const handlePrimaryButtonClick = useEventCallback((text?: string, images?: string[]) => {
+		// Mark that user has responded
+		userRespondedRef.current = true
 
-			const trimmedInput = text?.trim()
+		const trimmedInput = text?.trim()
 
-			switch (clineAsk) {
-				case "api_req_failed":
-				case "command":
-				case "tool":
-				case "use_mcp_server":
-				case "mistake_limit_reached":
+		switch (clineAsk) {
+			case "api_req_failed":
+			case "command":
+			case "tool":
+			case "use_mcp_server":
+			case "mistake_limit_reached":
+				// Only send text/images if they exist
+				if (trimmedInput || (images && images.length > 0)) {
+					postDraft({ type: "askResponse", askResponse: "yesButtonClicked" }, trimmedInput ?? "", images)
+				} else {
+					vscode.postMessage({ type: "askResponse", askResponse: "yesButtonClicked" })
+				}
+				break
+			case "resume_task":
+				// For completed subtasks (tasks with a parentTaskId and a completion_result),
+				// start a new task instead of resuming since the subtask is done
+				const isCompletedSubtaskForClick =
+					currentTaskItem?.parentTaskId &&
+					messagesRef.current.some(
+						(msg) => msg.ask === "completion_result" || msg.say === "completion_result",
+					)
+				if (isCompletedSubtaskForClick) {
+					startNewTask()
+				} else {
 					// Only send text/images if they exist
 					if (trimmedInput || (images && images.length > 0)) {
 						postDraft({ type: "askResponse", askResponse: "yesButtonClicked" }, trimmedInput ?? "", images)
 					} else {
 						vscode.postMessage({ type: "askResponse", askResponse: "yesButtonClicked" })
 					}
-					break
-				case "resume_task":
-					// For completed subtasks (tasks with a parentTaskId and a completion_result),
-					// start a new task instead of resuming since the subtask is done
-					const isCompletedSubtaskForClick =
-						currentTaskItem?.parentTaskId &&
-						messagesRef.current.some(
-							(msg) => msg.ask === "completion_result" || msg.say === "completion_result",
-						)
-					if (isCompletedSubtaskForClick) {
-						startNewTask()
-					} else {
-						// Only send text/images if they exist
-						if (trimmedInput || (images && images.length > 0)) {
-							postDraft(
-								{ type: "askResponse", askResponse: "yesButtonClicked" },
-								trimmedInput ?? "",
-								images,
-							)
-						} else {
-							vscode.postMessage({ type: "askResponse", askResponse: "yesButtonClicked" })
-						}
-					}
-					break
-				case "completion_result":
-					startNewTask()
-					break
-				case "resume_completed_task":
-					// Waiting for feedback, but we can just present a new task button
-					startNewTask()
-					break
-				case "command_output":
-					vscode.postMessage({ type: "terminalOperation", terminalOperation: "continue" })
-					break
-			}
+				}
+				break
+			case "completion_result":
+				startNewTask()
+				break
+			case "resume_completed_task":
+				// Waiting for feedback, but we can just present a new task button
+				startNewTask()
+				break
+			case "command_output":
+				vscode.postMessage({ type: "terminalOperation", terminalOperation: "continue" })
+				break
+		}
 
-			clearApprovalButtons()
-		},
-		[clineAsk, startNewTask, currentTaskItem?.parentTaskId, clearApprovalButtons, postDraft],
-	)
+		clearApprovalButtons()
+	})
 
-	const handleSecondaryButtonClick = useCallback(
-		(text?: string, images?: string[]) => {
-			// Mark that user has responded
-			userRespondedRef.current = true
+	const handleSecondaryButtonClick = useEventCallback((text?: string, images?: string[]) => {
+		// Mark that user has responded
+		userRespondedRef.current = true
 
-			const trimmedInput = text?.trim()
+		const trimmedInput = text?.trim()
 
-			if (isStreaming) {
-				vscode.postMessage({ type: "cancelTask" })
-				setDidClickCancel(true)
-				return
-			}
+		if (isStreaming) {
+			vscode.postMessage({ type: "cancelTask" })
+			setDidClickCancel(true)
+			return
+		}
 
-			switch (clineAsk) {
-				case "api_req_failed":
-				case "mistake_limit_reached":
-				case "resume_task":
-					startNewTask()
-					break
-				case "command":
-				case "tool":
-				case "use_mcp_server":
-					// Only send text/images if they exist
-					if (trimmedInput || (images && images.length > 0)) {
-						postDraft({ type: "askResponse", askResponse: "noButtonClicked" }, trimmedInput ?? "", images)
-					} else {
-						// Responds to the API with a "This operation failed" and lets it try again
-						vscode.postMessage({ type: "askResponse", askResponse: "noButtonClicked" })
-					}
-					break
-				case "command_output":
-					vscode.postMessage({ type: "terminalOperation", terminalOperation: "abort" })
-					break
-			}
-			clearApprovalButtons()
-		},
-		[clineAsk, startNewTask, isStreaming, setDidClickCancel, clearApprovalButtons, postDraft],
-	)
+		switch (clineAsk) {
+			case "api_req_failed":
+			case "mistake_limit_reached":
+			case "resume_task":
+				startNewTask()
+				break
+			case "command":
+			case "tool":
+			case "use_mcp_server":
+				// Only send text/images if they exist
+				if (trimmedInput || (images && images.length > 0)) {
+					postDraft({ type: "askResponse", askResponse: "noButtonClicked" }, trimmedInput ?? "", images)
+				} else {
+					// Responds to the API with a "This operation failed" and lets it try again
+					vscode.postMessage({ type: "askResponse", askResponse: "noButtonClicked" })
+				}
+				break
+			case "command_output":
+				vscode.postMessage({ type: "terminalOperation", terminalOperation: "abort" })
+				break
+		}
+		clearApprovalButtons()
+	})
 
 	const { info: model } = useSelectedModel(apiConfiguration)
 
@@ -1024,23 +1012,14 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 					}
 					break
 				case "condenseTaskContextStarted":
-					// Handle both manual and automatic condensation start
-					// We don't check the task ID because:
-					// 1. There can only be one active task at a time
-					// 2. Task switching resets isCondensing to false (see useEffect with currentTaskId dependency)
-					// 3. For new tasks, currentTaskItem may not be populated yet due to async state updates
-					if (message.text) {
+					// Automatic condensation shows progress but never sets the manual wait.
+					if (isMessageForCurrentTask(message.text, currentTaskIdRef.current)) {
 						setIsCondensing(true)
-						// Note: sendingDisabled is only set for manual condensation via handleCondenseContext
-						// Automatic condensation doesn't disable sending since the task is already running
 					}
 					break
 				case "condenseTaskContextResponse":
-					// Same reasoning as above - we trust this is for the current task
-					if (message.text) {
-						if (isCondensing && sendingDisabled) {
-							setSendingDisabled(false)
-						}
+					if (message.text && isMessageForCurrentTask(message.text, currentTaskIdRef.current)) {
+						finishManualCondenseWait(message.text)
 						setIsCondensing(false)
 					}
 					break
@@ -1061,7 +1040,7 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 			// not using its value but its reference.
 		},
 		[
-			isCondensing,
+			finishManualCondenseWait,
 			isHidden,
 			sendingDisabled,
 			enableButtons,
@@ -1094,6 +1073,11 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 		// Remove the 500-message limit to prevent array index shifting
 		// Virtuoso is designed to efficiently handle large lists through virtualization
 		const newVisibleMessages = modifiedMessages.filter((message) => {
+			// Old task histories can contain this warning. Zoo Code does not show it now.
+			if (message.say === "too_many_tools_warning") {
+				return false
+			}
+
 			// Filter out checkpoint_saved messages that should be suppressed
 			if (message.say === "checkpoint_saved") {
 				// Check if this checkpoint has the suppressMessage flag set
@@ -1575,7 +1559,7 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 		handleScrollToBottomClick()
 	}, [handleScrollToBottomClick])
 
-	const handleScrollToLatestCheckpoint = useCallback(() => {
+	const handleScrollToLatestCheckpoint = useEventCallback(() => {
 		if (checkpointIndices.length === 0) {
 			return
 		}
@@ -1591,7 +1575,7 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 			align: "center",
 			behavior: "smooth",
 		})
-	}, [checkpointIndices, enterUserBrowsingHistory])
+	})
 
 	const itemContent = useCallback(
 		(index: number, messageOrGroup: ClineMessage) => {
@@ -1726,7 +1710,7 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 			return
 		}
 		setIsCondensing(true)
-		setSendingDisabled(true)
+		startManualCondenseWait(taskId)
 		vscode.postMessage({ type: "condenseTaskContextRequest", text: taskId })
 	}
 
@@ -1776,6 +1760,8 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 						handleCondenseContext={handleCondenseContext}
 						todos={latestTodos}
 					/>
+
+					<DynamicToolsStatus />
 
 					{checkpointWarning && (
 						<div className="px-3">
@@ -1968,7 +1954,7 @@ const ChatViewComponent: React.ForwardRefRenderFunction<ChatViewRef, ChatViewPro
 				placeholderText={placeholderText}
 				selectedImages={selectedImages}
 				setSelectedImages={setSelectedImages}
-				onSend={() => handleSendMessage(inputValue, selectedImages)}
+				onSend={sendCurrentInput}
 				onSelectImages={selectImages}
 				shouldDisableImages={shouldDisableImages}
 				onHeightChange={() => {
