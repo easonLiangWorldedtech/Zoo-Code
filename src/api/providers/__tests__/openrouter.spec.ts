@@ -1544,7 +1544,9 @@ describe("OpenRouterHandler", () => {
 			await expect(collectStream(stream)).rejects.toThrow("openrouter API Error 500: upstream: boom")
 			expect(mockCaptureException).toHaveBeenCalledWith(
 				expect.objectContaining({
-					message: "upstream: boom",
+					// main builds the message as "<provider> API Error <code>: <raw>", so the
+					// telemetry record carries the formatted text, not the raw metadata message.
+					message: "openrouter API Error 500: upstream: boom",
 					provider: providerIdentifiers.openrouter,
 					modelId: "anthropic/claude-sonnet-4",
 					operation: "createMessage",
