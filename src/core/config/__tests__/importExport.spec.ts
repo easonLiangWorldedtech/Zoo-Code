@@ -61,25 +61,21 @@ vi.mock("vscode", () => ({
 	},
 }))
 
+// Shared instances so the default import (`import fs from "fs/promises"`) and the
+// named imports used by `utils/export` resolve to the same mocks.
+const fsMocks = vi.hoisted(() => {
+	const readFile = vi.fn()
+	const mkdir = vi.fn()
+	const writeFile = vi.fn()
+	const access = vi.fn()
+	const stat = vi.fn()
+	const constants = { F_OK: 0, R_OK: 4, W_OK: 2, X_OK: 1 }
+	return { readFile, mkdir, writeFile, access, stat, constants }
+})
+
 vi.mock("fs/promises", () => ({
-	default: {
-		readFile: vi.fn(),
-		mkdir: vi.fn(),
-		writeFile: vi.fn(),
-		access: vi.fn(),
-		constants: {
-			F_OK: 0,
-			R_OK: 4,
-		},
-	},
-	readFile: vi.fn(),
-	mkdir: vi.fn(),
-	writeFile: vi.fn(),
-	access: vi.fn(),
-	constants: {
-		F_OK: 0,
-		R_OK: 4,
-	},
+	...fsMocks,
+	default: fsMocks,
 }))
 
 vi.mock("os", () => ({
@@ -142,6 +138,10 @@ describe("importExport", () => {
 			import: vi.fn(),
 			listConfig: vi.fn(),
 		} as unknown as ReturnType<typeof vi.mocked<ProviderSettingsManager>>
+
+		// A remembered export location is usable unless a test says otherwise.
+		fsMocks.stat.mockResolvedValue({ isDirectory: () => true })
+		fsMocks.access.mockResolvedValue(undefined)
 
 		mockContextProxy = {
 			setValues: vi.fn(),
@@ -2412,6 +2412,13 @@ describe("importExport", () => {
 				providerProfiles: mockProviderProfiles,
 				globalSettings: mockGlobalSettings,
 			})
+			expect(mockContextProxy.setValue).toHaveBeenCalledWith(
+				"lastSettingsExportPath",
+				"/mock/path/zoo-code-settings.json",
+			)
+			expect((safeWriteJson as Mock).mock.invocationCallOrder[0]).toBeLessThan(
+				mockContextProxy.setValue.mock.invocationCallOrder[0],
+			)
 		})
 
 		it("should include globalSettings when allowedMaxRequests is null", async () => {
@@ -2471,6 +2478,8 @@ describe("importExport", () => {
 			expect(mockContextProxy.export).toHaveBeenCalled()
 			expect(fs.mkdir).toHaveBeenCalledWith("/mock/path", { recursive: true })
 			expect(safeWriteJson).toHaveBeenCalled() // safeWriteJson is called, but it will throw
+			// A location that never received the file must not steer the next dialog.
+			expect(mockContextProxy.setValue).not.toHaveBeenCalledWith("lastSettingsExportPath", expect.anything())
 			// The error is caught and the function exits silently.
 			// Optionally, ensure no error message was shown if that's part of "silent"
 			// expect(vscode.window.showErrorMessage).not.toHaveBeenCalled();
@@ -2500,6 +2509,8 @@ describe("importExport", () => {
 			expect(mockContextProxy.export).toHaveBeenCalled()
 			expect(fs.mkdir).toHaveBeenCalled()
 			expect(safeWriteJson).not.toHaveBeenCalled() // Should not be called since mkdir failed.
+			// A location that never received the file must not steer the next dialog.
+			expect(mockContextProxy.setValue).not.toHaveBeenCalledWith("lastSettingsExportPath", expect.anything())
 		})
 
 		it("should use the correct default save location", async () => {
@@ -3597,5 +3608,104 @@ describe("importExport", () => {
 				expect("modelMaxThinkingTokens" in provider).toBe(false) // Should be excluded
 			},
 		)
+
+		describe("dialog defaults for a remembered directory", () => {
+			const remembered = path.join("/usb", "zoo-code-settings.json")
+			const downloadsFallback = path.join("/mock/home", "Downloads", "zoo-code-settings.json")
+
+			const entryPoints = [
+				{
+					label: "import",
+					requiredMode: fsMocks.constants.R_OK | fsMocks.constants.X_OK,
+					dialog: () => vscode.window.showOpenDialog as Mock,
+					run: () =>
+						importSettings({
+							providerSettingsManager: mockProviderSettingsManager,
+							contextProxy: mockContextProxy,
+							customModesManager: mockCustomModesManager,
+						}),
+				},
+				{
+					label: "export",
+					requiredMode: fsMocks.constants.W_OK | fsMocks.constants.X_OK,
+					dialog: () => vscode.window.showSaveDialog as Mock,
+					run: () =>
+						exportSettings({
+							providerSettingsManager: mockProviderSettingsManager,
+							contextProxy: mockContextProxy,
+						}),
+				},
+			]
+
+			const cases = [
+				{
+					scenario: "remembered directory is usable",
+					checksAccess: true,
+					setup: () => undefined,
+					expectedFor: () => remembered,
+				},
+				{
+					scenario: "remembered directory no longer exists",
+					checksAccess: false,
+					setup: () => {
+						fsMocks.stat.mockRejectedValueOnce(Object.assign(new Error("ENOENT"), { code: "ENOENT" }))
+					},
+					expectedFor: () => downloadsFallback,
+				},
+				{
+					scenario: "remembered path is now a file",
+					checksAccess: false,
+					setup: () => {
+						fsMocks.stat.mockResolvedValueOnce({ isDirectory: () => false })
+					},
+					expectedFor: () => downloadsFallback,
+				},
+				{
+					scenario: "remembered directory is readable but read-only",
+					checksAccess: true,
+					setup: () => {
+						fsMocks.access.mockImplementation((_dir: string, mode: number) =>
+							(mode & fsMocks.constants.W_OK) === fsMocks.constants.W_OK
+								? Promise.reject(Object.assign(new Error("EACCES"), { code: "EACCES" }))
+								: Promise.resolve(),
+						)
+					},
+					expectedFor: (label: string) => (label === "import" ? remembered : downloadsFallback),
+				},
+			]
+
+			it.each(
+				entryPoints.flatMap((entryPoint) =>
+					cases.map((testCase) => ({
+						...entryPoint,
+						...testCase,
+					})),
+				),
+			)(
+				"resolves the $label dialog default when the $scenario",
+				async ({ label, requiredMode, checksAccess, dialog, run: runEntry, setup, expectedFor }) => {
+					mockContextProxy.getValue.mockImplementation((key: string) =>
+						key === "lastSettingsExportPath" ? remembered : undefined,
+					)
+					setup()
+					const openDialog = dialog()
+					openDialog.mockResolvedValue(undefined)
+
+					await runEntry()
+
+					if (checksAccess) {
+						expect(fs.access).toHaveBeenCalledWith(path.dirname(remembered), requiredMode)
+					} else {
+						expect(fs.access).not.toHaveBeenCalled()
+					}
+					expect(openDialog).toHaveBeenCalledTimes(1)
+					expect(openDialog).toHaveBeenCalledWith(
+						expect.objectContaining({
+							defaultUri: expect.objectContaining({ fsPath: expectedFor(label) }),
+						}),
+					)
+				},
+			)
+		})
 	})
 })

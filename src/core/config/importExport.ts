@@ -377,11 +377,19 @@ async function applySettingsImport(
  * @returns Promise resolving to import result
  */
 export const importSettings = async (options: ImportOptions) => {
-	// Use the last export path as a sensible default, falling back to Downloads
-	const defaultUri = resolveDefaultSaveUri(options.contextProxy, "lastSettingsExportPath", "zoo-code-settings.json", {
-		useWorkspace: false,
-		fallbackDir: path.join(os.homedir(), "Downloads"),
-	})
+	// Use the last export path as a sensible default, falling back to Downloads.
+	// An open dialog only reads from that folder, so requiring write access here
+	// would drop a read-only folder that does hold the settings file.
+	const defaultUri = await resolveDefaultSaveUri(
+		options.contextProxy,
+		"lastSettingsExportPath",
+		"zoo-code-settings.json",
+		{
+			useWorkspace: false,
+			fallbackDir: path.join(os.homedir(), "Downloads"),
+			accessMode: fs.constants.R_OK,
+		},
+	)
 
 	const uris = await vscode.window.showOpenDialog({
 		filters: { JSON: ["json"] },
@@ -422,8 +430,6 @@ export const exportSettings = async ({ providerSettingsManager, contextProxy }: 
 		return
 	}
 
-	await saveLastExportPath(contextProxy, "lastSettingsExportPath", uri)
-
 	try {
 		const providerProfiles = await providerSettingsManager.export()
 		const globalSettings = await contextProxy.export()
@@ -442,6 +448,9 @@ export const exportSettings = async ({ providerSettingsManager, contextProxy }: 
 		const dirname = path.dirname(uri.fsPath)
 		await fs.mkdir(dirname, { recursive: true })
 		await safeWriteJson(uri.fsPath, { providerProfiles, globalSettings })
+		// Remember only a location that actually received the file, so a failed
+		// export cannot steer the next dialog.
+		await saveLastExportPath(contextProxy, "lastSettingsExportPath", uri)
 	} catch (e) {
 		console.error("Failed to export settings:", e)
 		// Don't re-throw - the UI will handle showing error messages
