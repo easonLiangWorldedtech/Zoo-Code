@@ -38,6 +38,8 @@ import {
 	isRequestAborted,
 	mergeAbortSignalAndTimeout,
 	rejectOnAbort,
+	resolveModelWithAbort,
+	settleOnAbort,
 	throwIfAborted,
 	toSdkTimeoutMs,
 } from "./utils/abort-signal"
@@ -293,9 +295,22 @@ export class ZooGatewayHandler extends RouterProvider implements SingleCompletio
 		messages: Anthropic.Messages.MessageParam[],
 		metadata?: ApiHandlerCreateMessageMetadata,
 	): ApiStream {
+		// Fail fast when the task is already cancelled before any model-catalog
+		// work starts: the standardized AbortError wins over any failure the
+		// fallible resolution could raise — including the auth check below.
+		const externalAbortSignal = metadata?.abortSignal
+		if (externalAbortSignal?.aborted) {
+			throw createAbortError(this.service.name)
+		}
+
 		this.ensureAuthenticated()
 
-		const { id: modelId, info } = await this.fetchModel()
+		// Establish the cancellation scope around model resolution: a signal
+		// that fires while model metadata is loading settles on the
+		// standardized AbortError; any other resolution failure propagates
+		// unchanged.
+		const resolved = await resolveModelWithAbort(() => this.fetchModel(), externalAbortSignal, this.service.name)
+		const { id: modelId, info } = resolved
 
 		const openAiMessages: OpenAI.Chat.ChatCompletionMessageParam[] = [
 			{ role: "system", content: systemPrompt },
@@ -331,12 +346,30 @@ export class ZooGatewayHandler extends RouterProvider implements SingleCompletio
 			parallel_tool_calls: metadata?.parallelToolCalls ?? true,
 		}
 
+		// Per-request signal bridged from the caller's abort signal via the shared helper
+		// (pre-aborted guard, once-only listener, retained cleanup). The never-aborting
+		// fallback preserves the previous always-signal behaviour when the caller has no
+		// external signal, and dispose() detaches the listener when the request ends.
+		const { signal: bridgedSignal, dispose: detachExternalAbortSignal } =
+			bridgeExternalAbortSignal(externalAbortSignal)
+		const requestSignal = bridgedSignal ?? new AbortController().signal
+
 		try {
-			const completion = await this.client.chat.completions.create(body, {
+			const pendingCompletion = this.client.chat.completions.create(body, {
 				headers: requestHeaders,
+				signal: requestSignal,
 			})
+			// Race the create: the SDK sleeps out a Retry-After backoff without observing the signal, so
+			// awaiting it alone can outlive the cancel (the completion path below already races this way).
+			const completion = await settleOnAbort(pendingCompletion, bridgedSignal, this.service.name)
 
 			for await (const chunk of completion) {
+				// The SDK swallows the body-read abort and can end the iterator normally, so leave the loop
+				// here and let the checks below raise the contract AbortError.
+				if (externalAbortSignal?.aborted) {
+					break
+				}
+
 				// Once the gateway starts streaming the HTTP status is already 200, so it
 				// reports upstream failures (e.g. provider rate limits) as an in-band error
 				// chunk. Surface it so the user sees the real reason instead of an empty reply.
@@ -355,6 +388,10 @@ export class ZooGatewayHandler extends RouterProvider implements SingleCompletio
 				// Emit raw tool call chunks - NativeToolCallParser handles state management
 				if (delta?.tool_calls) {
 					for (const toolCall of delta.tool_calls) {
+						if (externalAbortSignal?.aborted) {
+							throw createAbortError(this.service.name) // a cancel must not emit the rest of this chunk
+						}
+
 						yield {
 							type: "tool_call_partial",
 							index: toolCall.index,
@@ -366,6 +403,12 @@ export class ZooGatewayHandler extends RouterProvider implements SingleCompletio
 				}
 
 				if (chunk.usage) {
+					// A cancel that lands after the text of this frame must not be billed: the usage item is the
+					// last thing the same iteration can still hand over.
+					if (externalAbortSignal?.aborted) {
+						throw createAbortError(this.service.name) // no usage chunk for a cancelled turn
+					}
+
 					const usage = chunk.usage as ZooGatewayUsage
 					yield {
 						type: "usage",
@@ -378,15 +421,36 @@ export class ZooGatewayHandler extends RouterProvider implements SingleCompletio
 				}
 			}
 		} catch (error) {
+			// Preserve abort identity (series standard): a cancelled request
+			// must surface as a DOM-standard AbortError before the gateway
+			// error surfacing/telemetry path, not the raw SDK abort error.
+			if (isRequestAborted(error, externalAbortSignal)) {
+				throw createAbortError(this.service.name)
+			}
 			try {
-				await surfaceGatewayApiError(error, requestToken, this.options.zooSessionToken)
+				// The notification can wait for the user: a cancel that arrives while it is open must settle at
+				// once instead of holding the iterator on the original 402 (same shape as completePrompt).
+				const surfacing = surfaceGatewayApiError(error, requestToken, this.options.zooSessionToken)
+				await settleOnAbort(surfacing, bridgedSignal, this.service.name)
 			} catch (surfaceError) {
-				console.error(
-					`Failed to surface ${this.service.name} error:`,
-					surfaceError instanceof Error ? surfaceError.message : surfaceError,
-				)
+				if (!externalAbortSignal?.aborted) {
+					console.error(
+						`Failed to surface ${this.service.name} error:`,
+						surfaceError instanceof Error ? surfaceError.message : surfaceError,
+					)
+				}
+			}
+			if (externalAbortSignal?.aborted) {
+				throw createAbortError(this.service.name) // cancelled while the notification was open
 			}
 			throw error
+		} finally {
+			detachExternalAbortSignal()
+		}
+		// The SDK can close the SSE iterator without throwing after a cancel: a cancelled stream must not
+		// read as a completed turn, so reject with the contract AbortError before the generator returns.
+		if (externalAbortSignal?.aborted) {
+			throw createAbortError(this.service.name)
 		}
 	}
 
