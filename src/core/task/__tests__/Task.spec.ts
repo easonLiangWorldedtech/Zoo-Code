@@ -46,6 +46,9 @@ import { ContextProxy } from "../../config/ContextProxy"
 import { parseMentions } from "../../mentions"
 import { MultiSearchReplaceDiffStrategy } from "../../diff/strategies/multi-search-replace"
 import type { ApiMessage } from "../../task-persistence"
+import * as taskMessagesModule from "../../task-persistence/taskMessages"
+import * as taskMetadataModule from "../../task-persistence/taskMetadata"
+import { getApiMetrics } from "../../../shared/getApiMetrics"
 import type { RequestPolicySnapshot } from "../../prompts/tools/effective-tool-policy"
 import type { InstructionFailureCollector } from "../../prompts/sections/custom-instructions"
 import { asyncStreamFrom } from "../../../test-utils/stream"
@@ -10914,5 +10917,282 @@ describe("pushToolResultToUserContent", () => {
 		task.pushToolResultToUserContent(toolResult2)
 
 		expect(task.userMessageContent).toEqual([toolResult1, toolResult2, image, text1, text2])
+	})
+})
+
+describe("saveClineMessages abandoned guard (#1021)", () => {
+	beforeEach(() => {
+		if (!TelemetryService.hasInstance()) {
+			TelemetryService.createInstance([])
+		}
+	})
+
+	// The history item carries stale links: a save that reaches updateTaskHistory()
+	// after abandonSubtask()'s atomicUpdatePair() cleared parentTaskId/rootTaskId
+	// would silently reattach the severed parent-child link.
+	const staleHistoryItem: HistoryItem = {
+		id: "orphan-subtask",
+		number: 7,
+		ts: Date.now(),
+		task: "orphan subtask",
+		tokensIn: 0,
+		tokensOut: 0,
+		totalCost: 0,
+		rootTaskId: "stale-root",
+		parentTaskId: "stale-parent",
+	}
+
+	function makeMockProvider() {
+		const mockProvider = Object.assign({} as MockedClineProvider, {
+			context: {
+				globalStorageUri: { fsPath: "/test/storage" },
+				globalState: {
+					get: vi.fn().mockImplementation(() => undefined),
+					update: vi.fn().mockResolvedValue(undefined),
+					keys: vi.fn().mockReturnValue([]),
+				},
+			},
+			getState: vi.fn().mockResolvedValue({
+				apiConfiguration: { apiProvider: providerIdentifiers.anthropic, apiKey: "test-key" },
+				mcpEnabled: false,
+			}),
+			getMcpHub: vi.fn().mockReturnValue(undefined),
+			postMessageToWebview: vi.fn().mockResolvedValue(undefined),
+			updateTaskHistory: vi.fn().mockResolvedValue(undefined),
+			taskHistoryStore: { get: vi.fn(() => undefined) },
+		})
+		return mockProvider
+	}
+
+	function createTask(provider: MockedClineProvider, historyItem?: HistoryItem) {
+		return new Task({
+			provider,
+			apiConfiguration: { apiProvider: providerIdentifiers.anthropic, apiKey: "test-key" },
+			task: historyItem ? undefined : "orphan subtask",
+			historyItem,
+			startTask: false,
+		})
+	}
+
+	it("persists messages but does not create a history row when the task was abandoned", async () => {
+		const saveSpy = vi.spyOn(taskMessagesModule, "saveTaskMessages").mockResolvedValue([])
+		const metaSpy = vi
+			.spyOn(taskMetadataModule, "taskMetadata")
+			.mockResolvedValue({ historyItem: staleHistoryItem, tokenUsage: getApiMetrics([]) })
+
+		try {
+			const mockProvider = makeMockProvider()
+			const task = createTask(mockProvider)
+			task.clineMessages = [{ ts: 1, type: "say", say: "text", text: "seeded message" }]
+
+			task.requestAbort(true)
+
+			const saved = await getTaskTestAccess(task).saveClineMessages()
+
+			expect(saved).toBe(true)
+			expect(saveSpy).toHaveBeenCalledTimes(1)
+			expect(saveSpy).toHaveBeenCalledWith(
+				expect.objectContaining({
+					taskId: task.taskId,
+					messages: expect.arrayContaining([expect.objectContaining({ text: "seeded message" })]),
+				}),
+			)
+			expect(mockProvider.updateTaskHistory).not.toHaveBeenCalled()
+		} finally {
+			saveSpy.mockRestore()
+			metaSpy.mockRestore()
+		}
+	})
+
+	it("does not recreate a deleted history row for a previously persisted task", async () => {
+		const saveSpy = vi.spyOn(taskMessagesModule, "saveTaskMessages").mockResolvedValue([])
+		const metaSpy = vi
+			.spyOn(taskMetadataModule, "taskMetadata")
+			.mockResolvedValue({ historyItem: staleHistoryItem, tokenUsage: getApiMetrics([]) })
+
+		try {
+			const mockProvider = makeMockProvider()
+			const task = createTask(mockProvider)
+			task.clineMessages = [{ ts: 1, type: "say", say: "text", text: "seeded message" }]
+
+			// First save persists the initial history row for the brand-new task.
+			const firstSaved = await getTaskTestAccess(task).saveClineMessages()
+			expect(firstSaved).toBe(true)
+			expect(mockProvider.updateTaskHistory).toHaveBeenCalledTimes(1)
+			expect(mockProvider.updateTaskHistory).toHaveBeenCalledWith(staleHistoryItem)
+
+			// Simulate deletion: the store no longer holds the row.
+			;(mockProvider.taskHistoryStore.get as ReturnType<typeof vi.fn>).mockReturnValue(undefined)
+			const secondSaved = await getTaskTestAccess(task).saveClineMessages()
+
+			expect(secondSaved).toBe(true)
+			expect(saveSpy).toHaveBeenCalledTimes(2)
+			expect(mockProvider.updateTaskHistory).toHaveBeenCalledTimes(1)
+		} finally {
+			saveSpy.mockRestore()
+			metaSpy.mockRestore()
+		}
+	})
+
+	it("does not recreate a deleted history row for a resumed abandoned task", async () => {
+		const saveSpy = vi.spyOn(taskMessagesModule, "saveTaskMessages").mockResolvedValue([])
+		const metaSpy = vi
+			.spyOn(taskMetadataModule, "taskMetadata")
+			.mockResolvedValue({ historyItem: staleHistoryItem, tokenUsage: getApiMetrics([]) })
+
+		try {
+			const mockProvider = makeMockProvider()
+			const task = createTask(mockProvider, staleHistoryItem)
+			task.clineMessages = [{ ts: 1, type: "say", say: "text", text: "seeded message" }]
+			task.requestAbort(true)
+
+			const saved = await getTaskTestAccess(task).saveClineMessages()
+
+			expect(saved).toBe(true)
+			expect(saveSpy).toHaveBeenCalledTimes(1)
+			expect(mockProvider.updateTaskHistory).not.toHaveBeenCalled()
+		} finally {
+			saveSpy.mockRestore()
+			metaSpy.mockRestore()
+		}
+	})
+
+	it("refreshes an existing history row without reattaching the severed link when abandoned", async () => {
+		const saveSpy = vi.spyOn(taskMessagesModule, "saveTaskMessages").mockResolvedValue([])
+		const metaSpy = vi.spyOn(taskMetadataModule, "taskMetadata").mockResolvedValue({
+			historyItem: { ...staleHistoryItem, tokensIn: 11, tokensOut: 7, totalCost: 0.02 },
+			tokenUsage: getApiMetrics([]),
+		})
+
+		try {
+			const mockProvider = makeMockProvider()
+			;(mockProvider.taskHistoryStore.get as ReturnType<typeof vi.fn>).mockReturnValue({
+				id: "orphan-subtask",
+				status: "completed",
+			})
+			const task = createTask(mockProvider)
+			task.clineMessages = [{ ts: 1, type: "say", say: "text", text: "seeded message" }]
+			task.requestAbort(true)
+
+			const saved = await getTaskTestAccess(task).saveClineMessages()
+
+			expect(saved).toBe(true)
+			expect(mockProvider.updateTaskHistory).toHaveBeenCalledTimes(1)
+			const update = (mockProvider.updateTaskHistory as ReturnType<typeof vi.fn>).mock.calls[0][0]
+			expect(update).toEqual(
+				expect.objectContaining({
+					id: "orphan-subtask",
+					tokensIn: 11,
+					tokensOut: 7,
+					totalCost: 0.02,
+					status: "completed",
+				}),
+			)
+			expect(update).not.toHaveProperty("parentTaskId")
+			expect(update).not.toHaveProperty("rootTaskId")
+		} finally {
+			saveSpy.mockRestore()
+			metaSpy.mockRestore()
+		}
+	})
+
+	it("omits the status key when the stored row has none so the merge keeps the stored status", async () => {
+		const saveSpy = vi.spyOn(taskMessagesModule, "saveTaskMessages").mockResolvedValue([])
+		const metaSpy = vi.spyOn(taskMetadataModule, "taskMetadata").mockResolvedValue({
+			historyItem: { ...staleHistoryItem, tokensIn: 11, tokensOut: 7, totalCost: 0.02 },
+			tokenUsage: getApiMetrics([]),
+		})
+
+		try {
+			const mockProvider = makeMockProvider()
+			;(mockProvider.taskHistoryStore.get as ReturnType<typeof vi.fn>).mockReturnValue({ id: "orphan-subtask" })
+			const task = createTask(mockProvider)
+			task.clineMessages = [{ ts: 1, type: "say", say: "text", text: "seeded message" }]
+			task.requestAbort(true)
+
+			const saved = await getTaskTestAccess(task).saveClineMessages()
+
+			expect(saved).toBe(true)
+			expect(mockProvider.updateTaskHistory).toHaveBeenCalledTimes(1)
+			const update = (mockProvider.updateTaskHistory as ReturnType<typeof vi.fn>).mock.calls[0][0]
+			expect(update).toEqual(
+				expect.objectContaining({
+					id: "orphan-subtask",
+					tokensIn: 11,
+					tokensOut: 7,
+					totalCost: 0.02,
+				}),
+			)
+			expect(update).not.toHaveProperty("parentTaskId")
+			expect(update).not.toHaveProperty("rootTaskId")
+			expect(update).not.toHaveProperty("status")
+		} finally {
+			saveSpy.mockRestore()
+			metaSpy.mockRestore()
+		}
+	})
+
+	it("writes the initial history row for a non-abandoned new task", async () => {
+		const saveSpy = vi.spyOn(taskMessagesModule, "saveTaskMessages").mockResolvedValue([])
+		const metaSpy = vi
+			.spyOn(taskMetadataModule, "taskMetadata")
+			.mockResolvedValue({ historyItem: staleHistoryItem, tokenUsage: getApiMetrics([]) })
+
+		try {
+			const mockProvider = makeMockProvider()
+			const task = createTask(mockProvider)
+
+			const saved = await getTaskTestAccess(task).saveClineMessages()
+
+			expect(saved).toBe(true)
+			expect(saveSpy).toHaveBeenCalledTimes(1)
+			expect(mockProvider.updateTaskHistory).toHaveBeenCalledTimes(1)
+			expect(mockProvider.updateTaskHistory).toHaveBeenCalledWith(staleHistoryItem)
+		} finally {
+			saveSpy.mockRestore()
+			metaSpy.mockRestore()
+		}
+	})
+
+	it("skips the history update when the task is abandoned while the save is in flight", async () => {
+		let resolveSave!: (value: import("@roo-code/types").ClineMessage[]) => void
+		const saveSpy = vi
+			.spyOn(taskMessagesModule, "saveTaskMessages")
+			.mockImplementation(
+				() => new Promise<import("@roo-code/types").ClineMessage[]>((resolve) => (resolveSave = resolve)),
+			)
+		const metaSpy = vi
+			.spyOn(taskMetadataModule, "taskMetadata")
+			.mockResolvedValue({ historyItem: staleHistoryItem, tokenUsage: getApiMetrics([]) })
+
+		try {
+			const mockProvider = makeMockProvider()
+			const task = createTask(mockProvider)
+			task.clineMessages = [{ ts: 1, type: "say", say: "text", text: "seeded message" }]
+
+			const savePromise = getTaskTestAccess(task).saveClineMessages()
+
+			// While saveTaskMessages() is pending, the history update must not have run yet.
+			expect(saveSpy).toHaveBeenCalledTimes(1)
+			expect(mockProvider.updateTaskHistory).not.toHaveBeenCalled()
+
+			task.requestAbort(true)
+			resolveSave([])
+
+			const saved = await savePromise
+
+			expect(saved).toBe(true)
+			expect(saveSpy).toHaveBeenCalledTimes(1)
+			expect(saveSpy).toHaveBeenCalledWith(
+				expect.objectContaining({
+					messages: expect.arrayContaining([expect.objectContaining({ text: "seeded message" })]),
+				}),
+			)
+			expect(mockProvider.updateTaskHistory).not.toHaveBeenCalled()
+		} finally {
+			resolveSave?.([])
+			saveSpy.mockRestore()
+			metaSpy.mockRestore()
+		}
 	})
 })

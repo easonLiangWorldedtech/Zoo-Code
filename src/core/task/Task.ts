@@ -745,6 +745,10 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 	// Initial status for the task's history item (set at creation time to avoid race conditions)
 	private readonly initialStatus?: "active" | "delegated" | "completed" | "interrupted"
 	private pendingAction?: PendingTaskAction
+	// True once updateTaskHistory() succeeds for this Task instance.
+	// Distinguishes a deleted row (missing from taskHistoryStore after a prior write)
+	// from a brand-new task's initial save.
+	private hasPersistedHistory = false
 
 	// MessageManager for high-level message operations (lazy initialized)
 	private _messageManager?: MessageManager
@@ -1939,8 +1943,40 @@ export class Task extends EventEmitter<TaskEvents> implements TaskLike {
 			const provider = this.providerRef.deref()
 			if (requireMetadataPersistence && !provider)
 				throw new Error("Provider lost while saving MCP tool selection")
-			const existingStatus = provider?.taskHistoryStore.get(this.taskId)?.status
-			await provider?.updateTaskHistory(existingStatus ? { ...historyItem, status: existingStatus } : historyItem)
+			if (!provider) {
+				return true
+			}
+
+			const existing = provider.taskHistoryStore.get(this.taskId)
+			if (!existing) {
+				// A missing store entry means either the row was deleted after an earlier
+				// write or this is the task's first save on this instance. Do not recreate
+				// a deleted row or create one for an abandoned task; let a non-abandoned
+				// initial save write its history row. Return true because
+				// saveTaskMessages() already succeeded above.
+				if (this.abandoned || this.hasPersistedHistory) {
+					return true
+				}
+				await provider.updateTaskHistory(historyItem)
+				this.hasPersistedHistory = true
+				return true
+			}
+
+			// A saveClineMessages() call can reach this point after abandonSubtask()
+			// clears parentTaskId/rootTaskId. When abandoned, omit the link keys so
+			// upsertCore merges refreshed metadata over the stored record without
+			// reattaching severed parent/root links.
+			if (this.abandoned) {
+				const { parentTaskId: _parentTaskId, rootTaskId: _rootTaskId, ...detachedHistoryItem } = historyItem
+				await provider.updateTaskHistory(
+					existing.status ? { ...detachedHistoryItem, status: existing.status } : detachedHistoryItem,
+				)
+			} else {
+				await provider.updateTaskHistory(
+					existing.status ? { ...historyItem, status: existing.status } : historyItem,
+				)
+			}
+			this.hasPersistedHistory = true
 		} catch (error) {
 			// The message array was persisted above; a metadata or task-history failure must
 			// not mask that write (see the method docs). The next saveClineMessages() call
